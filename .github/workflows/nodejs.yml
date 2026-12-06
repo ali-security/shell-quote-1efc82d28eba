@@ -1,10 +1,17 @@
 name: Node CI
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'tape test files to run (empty runs the full suite)'
+        required: false
+        default: ''
 
 jobs:
   matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       latest: ${{ steps.set-matrix.outputs.requireds }}
       nonlatest: ${{ steps.set-matrix.outputs.optionals }}
@@ -22,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         node-version: ${{ fromJson(needs.matrix.outputs.latest) }}
         exclude:
           - os: windows-latest
@@ -35,6 +42,7 @@ jobs:
             node-version: '0.8'
 
     runs-on: ${{matrix.os}}
+    timeout-minutes: 40
 
     steps:
     - uses: actions/checkout@v3
@@ -43,11 +51,20 @@ jobs:
       run: softwareupdate --install-rosetta --agree-to-license
       if: matrix.os == 'macos-latest'
 
+    - name: Use Node.js 23.3.0 for npm install
+      uses: actions/setup-node@v4
+      with:
+        node-version: '23.3.0'
+
+    - run: npm install
+
     - uses: ljharb/actions/node/install@main
-      name: 'nvm install ${{ matrix.node-version }} && npm install'
+      name: 'nvm install ${{ matrix.node-version }}'
       with:
         node-version: ${{ matrix.node-version }}
         skip-ls-check: true
+        skip-install: true
+        skip-latest-npm: true
       if: matrix.os != 'windows-latest'
 
     - name: Use Node.js ${{ matrix.node-version }}
@@ -56,45 +73,43 @@ jobs:
         node-version: ${{ matrix.node-version }}
       if: matrix.os == 'windows-latest'
 
-    - name: upgrade npm
-      run: npm install -g npm@6
-      env:
-        NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest' && matrix.node-version >= 6 && matrix.node-version <= 9
-      continue-on-error: true
+    - run: node -v
 
-    - run: npm install
-      env:
-        NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest'
-
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
 
   nonlatest:
     needs: [matrix, latest]
     name: 'non-latest majors'
-    continue-on-error: true
     if: ${{ needs.matrix.outputs.nonlatest != '[]' && (!github.head_ref || !startsWith(github.head_ref, 'renovate')) }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         node-version: ${{ fromJson(needs.matrix.outputs.nonlatest) }}
         exclude:
           - os: windows-latest
             node-version: '0.8'
 
     runs-on: ${{matrix.os}}
+    timeout-minutes: 40
 
     steps:
     - uses: actions/checkout@v3
 
+    - name: Use Node.js 23.3.0 for npm install
+      uses: actions/setup-node@v4
+      with:
+        node-version: '23.3.0'
+
+    - run: npm install
+
     - uses: ljharb/actions/node/install@main
-      name: 'nvm install ${{ matrix.node-version }} && npm install'
+      name: 'nvm install ${{ matrix.node-version }}'
       with:
         node-version: ${{ matrix.node-version }}
         skip-ls-check: true
+        skip-install: true
+        skip-latest-npm: true
       if: matrix.os != 'windows-latest'
 
     - name: Use Node.js ${{ matrix.node-version }}
@@ -103,17 +118,95 @@ jobs:
         node-version: ${{ matrix.node-version }}
       if: matrix.os == 'windows-latest'
 
-    - run: npm install
-      env:
-        NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest'
+    - run: node -v
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter || '''test/**/*.js''' }}
+
+  node-0_4:
+    name: 'node 0.4 (linux, compiled from source on centos 7)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Use Node.js 23.3.0 for npm install
+      uses: actions/setup-node@v4
+      with:
+        node-version: '23.3.0'
+
+    - run: npm install
+
+    - name: restore node 0.4.12 build
+      id: cache-node04
+      uses: actions/cache/restore@v4
+      with:
+        path: .node04
+        key: node-v0.4.12-centos7-${{ runner.os }}-${{ runner.arch }}
+
+    - name: compile node 0.4.12 on centos 7
+      if: steps.cache-node04.outputs.cache-hit != 'true'
+      run: |
+        mkdir -p .node04
+        docker run --rm -v "$PWD/.node04:/out" centos:7 bash -ec '
+          sed -i "s|^mirrorlist|#mirrorlist|g" /etc/yum.repos.d/CentOS-*.repo
+          sed -i "s|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g" /etc/yum.repos.d/CentOS-*.repo
+          yum install -y -q gcc gcc-c++ make python2 openssl-devel
+          curl -fsSL https://nodejs.org/dist/v0.4.12/node-v0.4.12.tar.gz | tar xz -C /tmp
+          cd /tmp/node-v0.4.12
+          ./configure
+          make -j"$(nproc)"
+          cp build/default/node /out/node
+          /out/node -v'
+
+    - name: save node 0.4.12 build
+      if: steps.cache-node04.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: .node04
+        key: node-v0.4.12-centos7-${{ runner.os }}-${{ runner.arch }}
+
+    - name: tests on node 0.4.12
+      # tape's CLI (bin/tape) uses `default:` as an object key, which node 0.4's V8 rejects;
+      # the tape library itself runs fine, so require every test file into one tape harness.
+      run: |
+        cat > .node04-run-tests.js <<'EOF'
+        var fs = require('fs');
+        var filter = process.env.TEST_FILTER;
+        var files = filter
+          ? filter.split(/\s+/).filter(Boolean)
+          : fs.readdirSync('test').filter(function (f) { return /\.js$/.test(f); }).sort().map(function (f) { return 'test/' + f; });
+        files.forEach(function (f) { require(process.cwd() + '/' + f); });
+        EOF
+        docker run --rm -v "$PWD:/src" -w /src -e TEST_FILTER="${{ inputs.test-filter }}" centos:7 bash -ec '
+          ./.node04/node -v
+          ./.node04/node .node04-run-tests.js'
+
+  pack:
+    name: 'npm pack'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Use Node.js 23.3.0
+      uses: actions/setup-node@v4
+      with:
+        node-version: '23.3.0'
+
+    - run: npm install
+
+    - run: npm pack
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: npm-package
+        path: shell-quote-*.tgz
+        if-no-files-found: error
 
   node:
     name: 'node majors, windows/mac'
     needs: [latest, nonlatest]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: 'echo tests completed'
